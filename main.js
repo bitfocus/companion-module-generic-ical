@@ -24,13 +24,20 @@ class ModuleInstance extends InstanceBase {
 		this.updateVariableDefinitions()
 
 		if (this.config.icalUrl) {
-			await this.setupIcalFeed()
-			this.updateStatus(InstanceStatus.Ok)
-			// Set up feed refresh interval
-			const refreshMinutes = Math.max(1, Math.min(1440, parseInt(this.config.refreshInterval) || 5))
-			this.log('debug', `Setting up feed refresh interval: ${refreshMinutes} minutes`)
-
-			this.startRefreshCalendarInterval()
+			// Kick off the initial feed load in the background. Companion enforces a
+			// ~10s timeout on init(), and a slow network / large feed can easily exceed
+			// that — causing the module to be killed before it ever reaches Ok.
+			// setupIcalFeed() already sets Status.Ok on success and handles errors internally.
+			this.setupIcalFeed()
+				.then(() => {
+					const refreshMinutes = Math.max(1, Math.min(1440, parseInt(this.config.refreshInterval) || 5))
+					this.log('debug', `Setting up feed refresh interval: ${refreshMinutes} minutes`)
+					this.startRefreshCalendarInterval()
+				})
+				.catch((error) => {
+					this.log('error', 'Initial calendar fetch failed: ' + error.toString())
+					this.updateStatus(InstanceStatus.ConnectionFailure, error.toString())
+				})
 		} else {
 			this.updateStatus(InstanceStatus.BadConfig, 'No iCal URL provided')
 		}
@@ -426,7 +433,7 @@ class ModuleInstance extends InstanceBase {
 			this.checkFeedbackState()
 		} catch (error) {
 			this.log('error', 'Failed to fetch iCal feed: ' + error.toString())
-			this.updateStatus(InstanceStatus.Error, error.toString())
+			this.updateStatus(InstanceStatus.ConnectionFailure, error.toString())
 		} finally {
 			this.isRefreshing = false
 		}
