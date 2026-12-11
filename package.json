@@ -1,6 +1,6 @@
 {
 	"name": "companion-module-generic-ical",
-	"version": "1.0.3",
+	"version": "1.0.4",
 	"description": "iCal feed integration for Companion",
 	"main": "main.js",
 	"scripts": {
