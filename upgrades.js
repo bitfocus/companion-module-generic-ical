@@ -1,7 +1,5 @@
 module.exports = [
-	/*
-	 * - This upgrade script was never needed, but leaving it to avoid issues
-	 */
+	// Never needed, but kept so existing upgrade indexes stay stable
 	function (_context, _props) {
 		const result = {
 			updatedConfig: null,
