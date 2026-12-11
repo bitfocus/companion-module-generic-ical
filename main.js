@@ -6,6 +6,8 @@ const UpdateVariableDefinitions = require('./variables')
 const ical = require('node-ical')
 const schedule = require('node-schedule')
 
+const FETCH_TIMEOUT_MS = 60 * 1000
+
 class ModuleInstance extends InstanceBase {
 	constructor(internal) {
 		super(internal)
@@ -14,40 +16,44 @@ class ModuleInstance extends InstanceBase {
 		this.refreshCalendarInterval = null
 		this.activeCheckInterval = null
 		this.isRefreshing = false
+		this.destroyed = false
+		// Bumped whenever the config changes (or on destroy) so a fetch started under an older config is discarded
+		this.configGeneration = 0
 	}
 
 	async init(config) {
 		this.config = config
-		this.updateStatus(InstanceStatus.Connecting)
 		this.updateActions()
 		this.updateFeedbacks()
 		this.updateVariableDefinitions()
 
-		if (this.config.icalUrl) {
-			// Kick off the initial feed load in the background. Companion enforces a
-			// ~10s timeout on init(), and a slow network / large feed can easily exceed
-			// that — causing the module to be killed before it ever reaches Ok.
-			// setupIcalFeed() already sets Status.Ok on success and handles errors internally.
-			// Use .finally() so the periodic refresh starts even if the first fetch fails,
-			// so a transient network blip at startup can self-heal on the next tick.
-			this.setupIcalFeed()
-				.catch((error) => {
-					this.log('error', 'Initial calendar fetch failed: ' + error.toString())
-					this.updateStatus(InstanceStatus.ConnectionFailure, error.toString())
-				})
-				.finally(() => {
-					this.startRefreshCalendarInterval()
-				})
-		} else {
-			this.updateStatus(InstanceStatus.BadConfig, 'No iCal URL provided')
-		}
+		this.startFeed()
 
 		// Start checking for active events periodically
 		this.startActiveEventCheck()
 	}
 
+	startFeed() {
+		if (!this.config.icalUrl) {
+			if (this.refreshCalendarInterval) {
+				clearInterval(this.refreshCalendarInterval)
+				this.refreshCalendarInterval = null
+			}
+			this.updateStatus(InstanceStatus.BadConfig, 'No iCal URL provided')
+			return
+		}
+
+		// Not awaited: Companion times out init() and configUpdated(), and a slow feed can exceed that.
+		// The interval starts first so a failed or hung fetch is retried on the next tick.
+		this.updateStatus(InstanceStatus.Connecting)
+		this.startRefreshCalendarInterval()
+		void this.setupIcalFeed()
+	}
+
 	async destroy() {
 		this.log('debug', 'destroy')
+		this.destroyed = true
+		this.configGeneration++
 		// Cancel all scheduled jobs
 		for (const job of this.scheduleJobs.values()) {
 			job.cancel()
@@ -75,7 +81,7 @@ class ModuleInstance extends InstanceBase {
 		// Clamp the configured interval into a sane range. Without this an invalid
 		// value (undefined, NaN, 0, negative) turns setInterval into a tight loop
 		// that would hammer the calendar feed.
-		const refreshMinutes = Math.max(1, Math.min(1440, parseInt(this.config.refreshInterval) || 5))
+		const refreshMinutes = Math.max(1, Math.min(1440, parseInt(this.config.refreshInterval) || 15))
 		this.log('debug', `Refreshing feed every ${refreshMinutes} minutes`)
 
 		this.refreshCalendarInterval = setInterval(
@@ -359,6 +365,7 @@ class ModuleInstance extends InstanceBase {
 
 	async configUpdated(config) {
 		this.config = config
+		this.configGeneration++
 		// Reset and reload events when config changes
 		for (const job of this.scheduleJobs.values()) {
 			job.cancel()
@@ -366,10 +373,7 @@ class ModuleInstance extends InstanceBase {
 		this.scheduleJobs.clear()
 		this.events.clear()
 
-		if (this.config.icalUrl) {
-			await this.setupIcalFeed()
-		}
-		this.startRefreshCalendarInterval()
+		this.startFeed()
 		this.startActiveEventCheck()
 	}
 
@@ -381,13 +385,25 @@ class ModuleInstance extends InstanceBase {
 		}
 
 		this.isRefreshing = true
+		const generation = this.configGeneration
 		try {
 			// Convert webcal:// to https://
 			const feedUrl = this.config.icalUrl.replace(/^webcal:\/\//i, 'https://')
 			this.log('debug', `Fetching calendar from: ${feedUrl}`)
 
-			const events = await ical.fromURL(feedUrl)
-			this.updateStatus(InstanceStatus.Ok)
+			let events
+			try {
+				events = await this.fetchCalendar(feedUrl)
+			} catch (error) {
+				if (generation !== this.configGeneration) return
+				this.log('error', 'Failed to fetch iCal feed: ' + error.toString())
+				this.updateStatus(InstanceStatus.ConnectionFailure, error.toString())
+				return
+			}
+			if (generation !== this.configGeneration) {
+				this.log('debug', 'Discarding calendar fetched for an outdated config')
+				return
+			}
 
 			// Clean up existing events and jobs before processing new ones
 			for (const job of this.scheduleJobs.values()) {
@@ -436,12 +452,30 @@ class ModuleInstance extends InstanceBase {
 			// Update variables and feedback state after loading events
 			this.updateEventVariables()
 			this.checkFeedbackState()
+			this.updateStatus(InstanceStatus.Ok)
 		} catch (error) {
-			this.log('error', 'Failed to fetch iCal feed: ' + error.toString())
-			this.updateStatus(InstanceStatus.ConnectionFailure, error.toString())
+			if (generation !== this.configGeneration) return
+			this.log('error', 'Failed to process iCal feed: ' + error.toString())
+			this.updateStatus(InstanceStatus.UnknownError, error.toString())
 		} finally {
 			this.isRefreshing = false
+			// A refresh requested while this one was running was skipped; if it was for a newer config, run it now
+			if (generation !== this.configGeneration && !this.destroyed && this.config.icalUrl) {
+				void this.setupIcalFeed()
+			}
 		}
+	}
+
+	// node-ical has no timeout of its own; without one a hung request would block every later refresh
+	fetchCalendar(url) {
+		let timer
+		const timeout = new Promise((_, reject) => {
+			timer = setTimeout(
+				() => reject(new Error(`Timed out after ${FETCH_TIMEOUT_MS / 1000}s fetching calendar`)),
+				FETCH_TIMEOUT_MS,
+			)
+		})
+		return Promise.race([ical.fromURL(url), timeout]).finally(() => clearTimeout(timer))
 	}
 
 	handleEventStart(event) {
